@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-29
+
+### Fixed
+- Fixed startup crash (`MongoDB WriteError code 40`: updating `schema_version` in both `$setOnInsert` and `$set`) in `SettingsRepository.ensure_initialized()`.
+- Added regression tests verifying update operators in `SettingsRepository` and `UsersRepository` never target overlapping field paths.
+
 ## [1.0.0] - 2026-12-29
 
 ### Added

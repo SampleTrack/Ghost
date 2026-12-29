@@ -25,7 +25,6 @@ class SettingsRepository:
             {"_id": GLOBAL_DOC_ID},
             {
                 "$setOnInsert": {
-                    "schema_version": schema_version,
                     "force_sub_channel": self._defaults.force_sub_channel,
                     "maintenance_mode": False,
                     "max_file_mb": self._defaults.max_file_size_mb,
