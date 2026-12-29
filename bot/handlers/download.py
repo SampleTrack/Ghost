@@ -6,7 +6,7 @@ import logging
 from typing import TYPE_CHECKING
 
 from pyrogram import Client, filters
-from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
 
 from bot.downloaders.detector import (
     UnsafeURLError,
@@ -177,7 +177,7 @@ async def _handle_url_request(client: Client, message: Message, url: str) -> Non
         await status.edit_text(
             "\n".join(lines),
             reply_markup=_build_format_keyboard(token, formats),
-            disable_web_page_preview=True,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
     except UnsafeURLError as exc:
         await status.edit_text(f"<b>Blocked link:</b> {escape_html(str(exc))}")

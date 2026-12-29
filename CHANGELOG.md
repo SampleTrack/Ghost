@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-29
+
+### Fixed
+- Replaced removed `disable_web_page_preview=True` kwarg on `Message.reply_text` / `Message.edit_text` with `link_preview_options=LinkPreviewOptions(is_disabled=True)` for Kurigram `2.2.28` compatibility (`start.py` and `download.py`).
+- Added an AST compatibility test (`tests/test_kurigram_compat.py`) verifying every Kurigram method and `InputMedia*` keyword argument used in `bot/` matches the installed library signatures.
+
 ## [1.0.1] - 2026-12-29
 
 ### Fixed

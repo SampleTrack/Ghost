@@ -6,13 +6,15 @@ import time
 from typing import TYPE_CHECKING
 
 from pyrogram import Client, filters
-from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
 
 from bot.utils.formatting import escape_html, format_bytes, format_duration
 from bot.version import APP_NAME, SCHEMA_VERSION, get_commit_sha, get_version_label
 
 if TYPE_CHECKING:
     from bot.core.state import AppState
+
+NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 
 def _state(client: Client) -> AppState:
@@ -53,7 +55,7 @@ async def cmd_start(client: Client, message: Message) -> None:
     await message.reply_text(
         text,
         reply_markup=_start_keyboard(client),
-        disable_web_page_preview=True,
+        link_preview_options=NO_PREVIEW,
     )
 
 
@@ -75,7 +77,7 @@ async def cmd_help(client: Client, message: Message) -> None:
         "/about — Architecture &amp; credits\n\n"
         f"<i>Current upload limit: {max_mb} MB per file. Only public or authorized links are supported.</i>"
     )
-    await message.reply_text(text, disable_web_page_preview=True)
+    await message.reply_text(text, link_preview_options=NO_PREVIEW)
 
 
 @Client.on_message(filters.command("platforms"))
@@ -98,7 +100,7 @@ async def cmd_platforms(client: Client, message: Message) -> None:
         f"• Carousel cap: <code>{state.config.max_carousel_items} items/post</code>\n"
         f"• Active concurrency: <code>{state.config.max_concurrent_downloads} jobs</code>"
     )
-    await message.reply_text(text, disable_web_page_preview=True)
+    await message.reply_text(text, link_preview_options=NO_PREVIEW)
 
 
 @Client.on_message(filters.command("myusage") & filters.private)
