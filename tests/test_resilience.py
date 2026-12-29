@@ -123,3 +123,28 @@ def test_error_classification_and_messages() -> None:
     )
     assert "Weird extractor failure 123" in unknown_msg
     assert "Instagram" in unknown_msg
+
+    pr_msg = friendly_ytdlp_error(
+        RuntimeError(
+            "ERROR: [youtube] A_fZnOwpj-s: Failed to extract any player response; "
+            "please report this issue on https://github.com/yt-dlp/yt-dlp/issues?q= , "
+            "filling out the appropriate issue template. Confirm you are on the latest version using yt-dlp -U"
+        ),
+        200,
+        platform="YouTube",
+        is_admin=True,
+    )
+    assert "server's IP" in pr_msg
+    assert "please report this issue" not in pr_msg.lower()
+    assert "/setcookies" in pr_msg
+    assert "YTDLP_PROXIES" in pr_msg
+
+    ig_fmt_msg = friendly_ytdlp_error(
+        RuntimeError("ERROR: [Instagram] abc: No video formats found"),
+        200,
+        platform="Instagram",
+        is_admin=True,
+    )
+    assert "Deno" not in ig_fmt_msg
+    assert "FFmpeg" not in ig_fmt_msg
+    assert "/setcookies" in ig_fmt_msg

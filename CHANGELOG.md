@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.3] - 2026-12-29
+
+### Fixed
+- Stripped `yt-dlp`'s `; please report this issue on ... Confirm you are on the latest version using yt-dlp -U` boilerplate inside `sanitize_error_detail()`.
+- Added dedicated guidance for `"Failed to extract any player response"` / `"All player responses are invalid"` explaining that the platform blocked/withheld player data from the server IP across all fallback clients (with admin hints for `/setcookies`, `YTDLP_PROXIES`, or `COBALT_API_URL`).
+- Fixed `"No video formats found"` / `"Requested format is not available"` messaging so FFmpeg/Deno tips only appear for YouTube, while Instagram and other platforms point to photo-only/private/server-IP causes.
+
 ## [1.1.2] - 2026-12-29
 
 ### Fixed

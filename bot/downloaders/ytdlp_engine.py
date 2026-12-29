@@ -122,12 +122,19 @@ def get_runtime_capabilities() -> dict[str, bool]:
     }
 
 
+YTDLP_REPORT_BOILERPLATE_RE = re.compile(
+    r";?\s*please report this issue on.*?(?:yt-dlp\s+-U|$)",
+    re.IGNORECASE,
+)
+
+
 def sanitize_error_detail(exc: Exception, *, max_len: int = 200) -> str:
-    """Return a compact, safe one-line summary of a yt-dlp error without ANSI codes or URLs."""
+    """Return a compact, safe one-line summary of a yt-dlp error without ANSI codes, URLs, or report noise."""
     raw = ANSI_RE.sub("", str(exc))
     raw = raw.replace("ERROR:", "").strip()
+    raw = YTDLP_REPORT_BOILERPLATE_RE.sub("", raw)
     raw = URL_IN_ERR_RE.sub("[url]", raw)
-    raw = re.sub(r"\s+", " ", raw)
+    raw = re.sub(r"\s+", " ", raw).strip(" ;.,")
     if len(raw) > max_len:
         raw = raw[: max_len - 1].rstrip() + "…"
     return raw or type(exc).__name__
@@ -588,10 +595,40 @@ def friendly_ytdlp_error(
         return base
     if is_network_or_dns_error(exc):
         return f"Network or DNS timeout reaching {platform}. Please retry in a moment.\nDetails: {detail}"
-    if "requested format is not available" in low or "no video formats found" in low:
-        base = f"No compatible format was returned by {platform} for this link."
+    if "failed to extract any player response" in low or "all player responses are invalid" in low:
+        base = (
+            f"{platform} blocked or withheld player data from this server's IP address "
+            "(all fallback clients were tried)."
+        )
         if is_admin:
-            base += "\nAdmin tip: Check /diag to confirm FFmpeg and Deno JS are installed (Docker runtime)."
+            tips = []
+            if not has_cookies:
+                tips.append("upload cookies with /setcookies")
+            if not has_proxies:
+                tips.append("add a residential proxy via YTDLP_PROXIES")
+            if not has_cobalt:
+                tips.append("or set COBALT_API_URL on a clean IP")
+            if tips:
+                base += f"\n\nAdmin tip: {', '.join(tips)}. Run /diag to verify status."
+        return base
+    if "requested format is not available" in low or "no video formats found" in low:
+        if platform in {"YouTube", "YouTube Music"}:
+            base = f"No compatible format was returned by {platform} for this link."
+            if is_admin:
+                base += "\nAdmin tip: Check /diag to confirm FFmpeg and Deno JS are OK."
+            return base
+        base = (
+            f"No downloadable video/media format was returned by {platform} "
+            "(the post may be photo-only, private, or blocked from this server IP)."
+        )
+        if is_admin:
+            tips = []
+            if not has_cookies:
+                tips.append("upload cookies with /setcookies")
+            if not has_proxies:
+                tips.append("set YTDLP_PROXIES")
+            if tips:
+                base += f"\nAdmin tip: {', '.join(tips)}."
         return base
     if "video unavailable" in low or "not available" in low or "http error 404" in low:
         return f"This {platform} media is unavailable, deleted, or region-restricted."
@@ -669,7 +706,8 @@ def _probe_sync(
                 item_count=len(entries) if entries else 1,
             )
         except Exception as exc:
-            last_exc = exc
+            if last_exc is None or not is_network_or_dns_error(exc):
+                last_exc = exc
             if is_rate_limit_error(exc):
                 if proxy_pool:
                     proxy_pool.mark_rate_limited(strategy.proxy)
@@ -932,7 +970,8 @@ def _download_sync(
         except DownloadCancelledError:
             raise
         except Exception as exc:
-            last_exc = exc
+            if last_exc is None or not is_network_or_dns_error(exc):
+                last_exc = exc
             if is_rate_limit_error(exc):
                 if proxy_pool:
                     proxy_pool.mark_rate_limited(strategy.proxy)
