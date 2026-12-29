@@ -1,4 +1,4 @@
-"""Inline callback handlers: format download execution, caching, cancel, and force-sub recheck."""
+"""Inline callback handlers: format download execution, caching, Cobalt fallback, cancel, and force-sub recheck."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from pyrogram.types import (
 )
 
 from bot.core.progress import ProgressTracker
+from bot.downloaders.cobalt_engine import CobaltFallbackError, download_with_cobalt
 from bot.downloaders.detector import UnsafeURLError
 from bot.downloaders.direct_engine import DirectDownloadError, download_direct_file
 from bot.downloaders.ytdlp_engine import (
@@ -26,7 +27,10 @@ from bot.downloaders.ytdlp_engine import (
     MediaItem,
     download_with_ytdlp,
     friendly_ytdlp_error,
+    is_bot_or_auth_error,
+    is_rate_limit_error,
 )
+from bot.handlers.download import _handle_url_request
 from bot.utils.formatting import build_media_caption, escape_html
 from bot.utils.fs import job_temp_dir, prepare_telegram_thumbnail
 
@@ -173,6 +177,28 @@ async def cb_fsub_check(client: Client, query: CallbackQuery) -> None:
     await query.answer("You haven't joined the channel yet.", show_alert=True)
 
 
+@Client.on_callback_query(filters.regex(r"^rf:([0-9a-f]+)$"))
+async def cb_refresh_formats(client: Client, query: CallbackQuery) -> None:
+    state = _state(client)
+    token = query.matches[0].group(1)
+    job = await state.db.pending.get(token) if state.db.pending else None
+    if not job:
+        await query.answer("Selection expired. Please resend the URL.", show_alert=True)
+        return
+    if job["user_id"] != query.from_user.id and query.from_user.id not in state.config.admin_ids:
+        await query.answer("This menu belongs to another user.", show_alert=True)
+        return
+    if state.db.pending:
+        await state.db.pending.delete(token)
+    await query.answer("Fetching fresh formats...")
+    target_msg = query.message.reply_to_message or query.message
+    try:
+        await query.message.delete()
+    except RPCError:
+        pass
+    await _handle_url_request(client, target_msg, str(job["url"]), force_refresh=True)
+
+
 @Client.on_callback_query(filters.regex(r"^pmx:([0-9a-f]+)$"))
 async def cb_dismiss_picker(client: Client, query: CallbackQuery) -> None:
     state = _state(client)
@@ -305,18 +331,52 @@ async def cb_execute_download(client: Client, query: CallbackQuery) -> None:
                     async def _ydl_prog(cur: int, tot: int, speed: float | None, eta: float | None) -> None:
                         await tracker.update(cur, tot, speed_bps=speed, eta_seconds=eta)
 
-                    items = await download_with_ytdlp(
-                        url,
-                        job_dir=work_dir,
-                        format_key=fmt_key,
-                        max_bytes=max_bytes,
-                        max_carousel_items=state.config.max_carousel_items,
-                        cookie_path=state.cookies.path,
-                        proxy=state.config.ytdlp_proxy,
-                        socket_timeout=state.config.ytdlp_socket_timeout,
-                        cancel_event=cancel_event,
-                        async_progress=_ydl_prog,
-                    )
+                    try:
+                        items = await download_with_ytdlp(
+                            url,
+                            platform=platform,
+                            job_dir=work_dir,
+                            format_key=fmt_key,
+                            max_bytes=max_bytes,
+                            max_carousel_items=state.config.max_carousel_items,
+                            cookie_path=state.cookies.path,
+                            proxy_pool=state.proxy_pool,
+                            socket_timeout=state.config.ytdlp_socket_timeout,
+                            force_ipv4=state.config.ytdlp_force_ipv4,
+                            impersonate=state.config.ytdlp_impersonate,
+                            sleep_requests=state.config.ytdlp_sleep_requests,
+                            rate_limits=state.rate_limits,
+                            cancel_event=cancel_event,
+                            async_progress=_ydl_prog,
+                        )
+                    except DownloadCancelledError:
+                        raise
+                    except Exception as exc:
+                        if state.config.cobalt_api_url and (
+                            is_rate_limit_error(exc) or is_bot_or_auth_error(exc)
+                        ):
+                            logger.info("yt-dlp blocked for %s; falling back to Cobalt API", platform)
+                            tracker.set_stage(f"Retrying {escape_html(platform)} via fallback extractor...")
+                            await status_msg.edit_text(
+                                f"<b>Retrying {escape_html(platform)} via fallback extractor...</b>"
+                            )
+
+                            async def _cobalt_prog(cur: int, tot: int) -> None:
+                                await tracker.update(cur, tot, force=(tot > 0 and cur >= tot))
+
+                            items = await download_with_cobalt(
+                                url,
+                                cobalt_api_url=state.config.cobalt_api_url,
+                                cobalt_api_key=state.config.cobalt_api_key,
+                                format_key=fmt_key,
+                                job_dir=work_dir,
+                                max_bytes=max_bytes,
+                                max_items=state.config.max_carousel_items,
+                                cancel_event=cancel_event,
+                                progress_callback=_cobalt_prog,
+                            )
+                        else:
+                            raise
 
                 if cancel_event.is_set():
                     raise DownloadCancelledError("Download cancelled.")
@@ -376,7 +436,7 @@ async def cb_execute_download(client: Client, query: CallbackQuery) -> None:
             await status_msg.edit_text("Download cancelled.")
         except RPCError:
             pass
-    except (DirectDownloadError, UnsafeURLError) as exc:
+    except (DirectDownloadError, UnsafeURLError, CobaltFallbackError) as exc:
         try:
             await status_msg.edit_text(f"<b>Download failed:</b> {escape_html(str(exc))}")
         except RPCError:
@@ -384,7 +444,19 @@ async def cb_execute_download(client: Client, query: CallbackQuery) -> None:
     except Exception as exc:
         logger.warning("Download failed for %s (%s): %s", platform, fmt_key, exc)
         try:
-            await status_msg.edit_text(escape_html(friendly_ytdlp_error(exc, max_mb)))
+            await status_msg.edit_text(
+                escape_html(
+                    friendly_ytdlp_error(
+                        exc,
+                        max_mb,
+                        platform=platform,
+                        has_cookies=state.cookies.path is not None,
+                        has_proxies=state.proxy_pool.configured,
+                        has_cobalt=bool(state.config.cobalt_api_url),
+                        is_admin=is_admin,
+                    )
+                )
+            )
         except RPCError:
             pass
     finally:

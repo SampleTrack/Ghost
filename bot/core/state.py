@@ -6,7 +6,9 @@ import asyncio
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+
+from bot.core.resilience import ProxyPool, RateLimitTracker, TTLCache
 
 if TYPE_CHECKING:
     from bot.config import Settings
@@ -24,6 +26,9 @@ class AppState:
     started_at: float = field(default_factory=time.monotonic)
     bot_username: str | None = None
     _semaphore: asyncio.Semaphore | None = field(default=None, init=False, repr=False)
+    proxy_pool: ProxyPool = field(init=False, repr=False)
+    probe_cache: TTLCache[Any] = field(init=False, repr=False)
+    rate_limits: RateLimitTracker = field(init=False, repr=False)
     _cancel_events: dict[str, threading.Event] = field(default_factory=dict, init=False, repr=False)
     _job_owners: dict[str, int] = field(default_factory=dict, init=False, repr=False)
     _user_last_req: dict[int, float] = field(default_factory=dict, init=False, repr=False)
@@ -31,6 +36,9 @@ class AppState:
 
     def __post_init__(self) -> None:
         self._semaphore = asyncio.Semaphore(self.config.max_concurrent_downloads)
+        self.proxy_pool = ProxyPool(self.config.ytdlp_proxies)
+        self.probe_cache = TTLCache(max_size=200, ttl_seconds=900)
+        self.rate_limits = RateLimitTracker()
 
     @property
     def semaphore(self) -> asyncio.Semaphore:

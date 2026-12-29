@@ -86,6 +86,7 @@ class Database:
             "created_at",
             self._config.pending_ttl_minutes * 60,
         )
+        await self.raw["media_cache"].create_index("url_hash", name="idx_url_hash", sparse=True)
 
     async def ping(self) -> bool:
         """Return True if MongoDB responds to ping, False otherwise."""

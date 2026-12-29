@@ -76,6 +76,42 @@ def normalize_channel_ref(raw: str | None) -> int | str | None:
     return f"@{value}"
 
 
+def parse_proxy_list(proxies_raw: str, single_proxy: str | None = None) -> tuple[str, ...]:
+    """Parse comma/whitespace/newline-separated proxy URLs, merging optional legacy YTDLP_PROXY."""
+    seen: list[str] = []
+    sources = [proxies_raw]
+    if single_proxy:
+        sources.append(single_proxy)
+    for src in sources:
+        for token in re.split(r"[,\s]+", src.strip()):
+            cleaned = token.strip()
+            if cleaned and cleaned not in seen:
+                seen.append(cleaned)
+    return tuple(seen)
+
+
+def _parse_float(
+    name: str,
+    default: float,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        value = default
+    else:
+        try:
+            value = float(raw)
+        except ValueError as exc:
+            raise ValueError(f"{name} must be a number, got {raw!r}") from exc
+    if min_value is not None and value < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {value}")
+    if max_value is not None and value > max_value:
+        raise ValueError(f"{name} must be <= {max_value}, got {value}")
+    return value
+
+
 def _parse_bool(name: str, default: bool = False) -> bool:
     raw = os.getenv(name, "").strip().lower()
     if not raw:
@@ -105,6 +141,12 @@ class Settings:
     pending_ttl_minutes: int = 15
     cookies_base64: str | None = None
     ytdlp_proxy: str | None = None
+    ytdlp_proxies: tuple[str, ...] = ()
+    ytdlp_force_ipv4: bool = True
+    ytdlp_impersonate: str = "chrome"
+    ytdlp_sleep_requests: float = 0.5
+    cobalt_api_url: str | None = None
+    cobalt_api_key: str | None = None
     direct_timeout_seconds: int = 120
     ytdlp_socket_timeout: int = 30
     host: str = "0.0.0.0"
@@ -123,6 +165,11 @@ class Settings:
         secrets = [self.bot_token, self.api_hash, self.mongo_uri]
         if self.cookies_base64:
             secrets.append(self.cookies_base64)
+        if self.cobalt_api_key:
+            secrets.append(self.cobalt_api_key)
+        for proxy in self.ytdlp_proxies:
+            if "@" in proxy:
+                secrets.append(proxy)
         return tuple(s for s in secrets if s and len(s) >= 6)
 
 
@@ -163,6 +210,12 @@ def load_settings(*, load_env_file: bool = True) -> Settings:
 
     cookies_b64 = os.getenv("COOKIES_BASE64", "").strip() or None
     ytdlp_proxy = os.getenv("YTDLP_PROXY", "").strip() or None
+    ytdlp_proxies = parse_proxy_list(os.getenv("YTDLP_PROXIES", ""), ytdlp_proxy)
+    ytdlp_impersonate = (os.getenv("YTDLP_IMPERSONATE", "chrome").strip() or "chrome").lower()
+    cobalt_api_url = os.getenv("COBALT_API_URL", "").strip().rstrip("/") or None
+    if cobalt_api_url and not cobalt_api_url.startswith(("http://", "https://")):
+        raise ValueError("COBALT_API_URL must start with 'http://' or 'https://'")
+    cobalt_api_key = os.getenv("COBALT_API_KEY", "").strip() or None
     support_url = os.getenv("SUPPORT_URL", "").strip() or None
     log_level = (os.getenv("LOG_LEVEL", "INFO").strip() or "INFO").upper()
 
@@ -184,7 +237,13 @@ def load_settings(*, load_env_file: bool = True) -> Settings:
         cache_ttl_days=_parse_int("CACHE_TTL_DAYS", 30, min_value=1, max_value=365),
         pending_ttl_minutes=_parse_int("PENDING_TTL_MINUTES", 15, min_value=5, max_value=120),
         cookies_base64=cookies_b64,
-        ytdlp_proxy=ytdlp_proxy,
+        ytdlp_proxy=ytdlp_proxies[0] if ytdlp_proxies else None,
+        ytdlp_proxies=ytdlp_proxies,
+        ytdlp_force_ipv4=_parse_bool("YTDLP_FORCE_IPV4", default=True),
+        ytdlp_impersonate=ytdlp_impersonate,
+        ytdlp_sleep_requests=_parse_float("YTDLP_SLEEP_REQUESTS", 0.5, min_value=0.0, max_value=10.0),
+        cobalt_api_url=cobalt_api_url,
+        cobalt_api_key=cobalt_api_key,
         direct_timeout_seconds=_parse_int("DIRECT_TIMEOUT_SECONDS", 120, min_value=10, max_value=900),
         ytdlp_socket_timeout=_parse_int("YTDLP_SOCKET_TIMEOUT", 30, min_value=5, max_value=180),
         host=os.getenv("HOST", "0.0.0.0").strip() or "0.0.0.0",

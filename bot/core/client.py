@@ -42,6 +42,7 @@ async def register_bot_commands(app: Client, admin_ids: frozenset[int]) -> None:
     ]
     admin_commands = user_commands + [
         BotCommand("stats", "Bot statistics & system health"),
+        BotCommand("diag", "Anti-429 & runtime diagnostics"),
         BotCommand("broadcast", "Reply to a message to broadcast"),
         BotCommand("ban", "Ban a user ID"),
         BotCommand("unban", "Unban a user ID"),

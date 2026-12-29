@@ -1,22 +1,31 @@
-"""Async wrapper around yt-dlp for multi-platform video, audio, and carousel extraction."""
+"""Async wrapper around yt-dlp with anti-429 retry ladder, impersonation, and client rotation."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import shutil
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yt_dlp
 from yt_dlp.utils import DownloadError
 
+from bot.core.resilience import ProxyPool, RateLimitTracker
 from bot.downloaders.detector import classify_extension, is_social_carousel_platform
 from bot.utils.formatting import format_bytes, sanitize_filename
 
 logger = logging.getLogger(__name__)
+
+DESKTOP_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+)
 
 
 class DownloadCancelledError(Exception):
@@ -50,6 +59,17 @@ class ProbeResult:
     item_count: int = 1
 
 
+@dataclass(frozen=True, slots=True)
+class RetryStrategy:
+    """Single extraction attempt configuration in the anti-429 fallback ladder."""
+
+    name: str
+    use_cookies: bool = True
+    proxy: str | None = None
+    impersonate_client: str | None = None
+    youtube_clients: tuple[str, ...] | None = None
+
+
 def _has_deno() -> bool:
     return shutil.which("deno") is not None
 
@@ -58,12 +78,209 @@ def _has_ffmpeg() -> bool:
     return shutil.which("ffmpeg") is not None
 
 
+def _has_curl_cffi() -> bool:
+    try:
+        import curl_cffi  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def _make_impersonate_target(client: str | None) -> Any | None:
+    if not client or client in {"none", "off", "false", "0"} or not _has_curl_cffi():
+        return None
+    try:
+        from yt_dlp.networking.impersonate import ImpersonateTarget
+
+        return ImpersonateTarget(client)
+    except Exception:
+        return None
+
+
+def get_runtime_capabilities() -> dict[str, bool]:
+    """Return runtime binary/library availability for /diag and /stats."""
+    return {
+        "ffmpeg": _has_ffmpeg(),
+        "deno": _has_deno(),
+        "curl_cffi": _has_curl_cffi(),
+    }
+
+
+def is_youtube_url(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    return any(
+        host == d or host.endswith("." + d)
+        for d in ("youtube.com", "youtu.be", "m.youtube.com", "music.youtube.com", "youtube-nocookie.com")
+    )
+
+
+def is_rate_limit_error(exc: Exception) -> bool:
+    low = str(exc).lower()
+    return any(
+        needle in low
+        for needle in (
+            "http error 429",
+            "too many requests",
+            "rate limit",
+            "rate-limit",
+            "please wait a few minutes",
+        )
+    )
+
+
+def is_bot_or_auth_error(exc: Exception) -> bool:
+    low = str(exc).lower()
+    return any(
+        needle in low
+        for needle in (
+            "sign in to confirm",
+            "login required",
+            "not a bot",
+            "http error 403",
+            "forbidden",
+            "checkpoint",
+        )
+    )
+
+
+def is_retryable_error(exc: Exception) -> bool:
+    """Return True only when switching client/impersonation/proxy could plausibly succeed."""
+    if isinstance(exc, DownloadCancelledError):
+        return False
+    low = str(exc).lower()
+    non_retryable = (
+        "file is larger than max-filesize",
+        "unsupported url",
+        "private video",
+        "is private",
+        "video has been removed",
+        "account associated with this video has been terminated",
+    )
+    if any(token in low for token in non_retryable):
+        return False
+    return is_rate_limit_error(exc) or is_bot_or_auth_error(exc) or any(
+        token in low
+        for token in (
+            "timed out",
+            "connection reset",
+            "temporarily unavailable",
+            "requested format is not available",
+            "unable to download webpage",
+            "impersonat",
+            "http error 5",
+        )
+    )
+
+
+def build_retry_strategies(
+    url: str,
+    *,
+    has_cookies: bool,
+    impersonate: str = "chrome",
+    proxy_candidates: list[str | None] | None = None,
+) -> list[RetryStrategy]:
+    """Build an ordered anti-429 fallback ladder tailored to the target platform."""
+    proxies = proxy_candidates or [None]
+    primary_proxy = proxies[0]
+    imp = impersonate if (impersonate and impersonate not in {"none", "off", "false", "0"}) else None
+    alt_imp = "safari" if imp == "chrome" else None
+    strategies: list[RetryStrategy] = []
+
+    if is_youtube_url(url):
+        strategies.append(
+            RetryStrategy("yt-primary", use_cookies=has_cookies, proxy=primary_proxy, impersonate_client=imp)
+        )
+        strategies.append(
+            RetryStrategy(
+                "yt-tv-mweb",
+                use_cookies=has_cookies,
+                proxy=proxies[1] if len(proxies) > 1 else primary_proxy,
+                impersonate_client=imp,
+                youtube_clients=("tv", "mweb"),
+            )
+        )
+        strategies.append(
+            RetryStrategy(
+                "yt-safari-embedded",
+                use_cookies=False,
+                proxy=proxies[-1],
+                impersonate_client=alt_imp,
+                youtube_clients=("web_safari", "web_embedded"),
+            )
+        )
+        strategies.append(
+            RetryStrategy(
+                "yt-android-vr",
+                use_cookies=False,
+                proxy=proxies[-1],
+                impersonate_client=None,
+                youtube_clients=("android_vr",),
+            )
+        )
+    else:
+        strategies.append(
+            RetryStrategy("primary", use_cookies=has_cookies, proxy=primary_proxy, impersonate_client=imp)
+        )
+        if len(proxies) > 1:
+            for idx, extra_proxy in enumerate(proxies[1:], start=2):
+                strategies.append(
+                    RetryStrategy(
+                        f"proxy-{idx}",
+                        use_cookies=has_cookies,
+                        proxy=extra_proxy,
+                        impersonate_client=imp,
+                    )
+                )
+        if alt_imp:
+            strategies.append(
+                RetryStrategy(
+                    "alt-impersonate",
+                    use_cookies=has_cookies,
+                    proxy=proxies[-1],
+                    impersonate_client=alt_imp,
+                )
+            )
+        if has_cookies:
+            strategies.append(
+                RetryStrategy(
+                    "anonymous",
+                    use_cookies=False,
+                    proxy=proxies[-1],
+                    impersonate_client=imp,
+                )
+            )
+        strategies.append(
+            RetryStrategy(
+                "plain-fallback",
+                use_cookies=False,
+                proxy=proxies[-1],
+                impersonate_client=None,
+            )
+        )
+
+    # Deduplicate identical strategies while preserving order
+    deduped: list[RetryStrategy] = []
+    seen: set[tuple[Any, ...]] = set()
+    for s in strategies:
+        key = (s.use_cookies, s.proxy, s.impersonate_client, s.youtube_clients)
+        if key not in seen:
+            seen.add(key)
+            deduped.append(s)
+    return deduped
+
+
 def _base_ydl_opts(
     *,
     cookie_path: Path | None = None,
+    strategy: RetryStrategy | None = None,
     proxy: str | None = None,
     socket_timeout: int = 30,
+    force_ipv4: bool = True,
+    sleep_requests: float = 0.5,
 ) -> dict[str, Any]:
+    chosen_proxy = strategy.proxy if strategy is not None else proxy
+    use_cookies = strategy.use_cookies if strategy is not None else True
+
     opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
@@ -71,17 +288,45 @@ def _base_ydl_opts(
         "socket_timeout": socket_timeout,
         "retries": 3,
         "fragment_retries": 3,
+        "extractor_retries": 2,
         "geo_bypass": True,
         "nocheckcertificate": False,
         "concurrent_fragment_downloads": 2,
+        "force_ipv4": force_ipv4,
+        "sleep_interval_requests": sleep_requests,
+        "retry_sleep_functions": {
+            "http": lambda n: min(10.0, 0.8 * (2**n)),
+            "fragment": lambda n: min(8.0, 0.5 * (2**n)),
+            "extractor": lambda n: min(8.0, 0.7 * (2**n)),
+        },
+        "http_headers": {"Accept-Language": "en-US,en;q=0.9"},
     }
-    if cookie_path and cookie_path.exists():
+    if use_cookies and cookie_path and cookie_path.exists():
         opts["cookiefile"] = str(cookie_path)
-    if proxy:
-        opts["proxy"] = proxy
+    if chosen_proxy:
+        opts["proxy"] = chosen_proxy
     if _has_deno():
         opts["js_runtimes"] = {"deno": {}}
+
+    target = _make_impersonate_target(strategy.impersonate_client if strategy else None)
+    if target is not None:
+        opts["impersonate"] = target
+    else:
+        opts["http_headers"]["User-Agent"] = DESKTOP_USER_AGENT
+
+    if strategy and strategy.youtube_clients:
+        opts["extractor_args"] = {"youtube": {"player_client": list(strategy.youtube_clients)}}
     return opts
+
+
+def _sleep_cancelable(seconds: float, cancel_event: Any) -> None:
+    if seconds <= 0:
+        return
+    if cancel_event is not None:
+        if cancel_event.wait(seconds):
+            raise DownloadCancelledError("Download cancelled by user.")
+    else:
+        time.sleep(seconds)
 
 
 def _estimate_size(fmt: dict[str, Any]) -> int | None:
@@ -122,7 +367,6 @@ def build_format_options(info: dict[str, Any], max_bytes: int) -> list[dict[str,
             size = _estimate_size(fmt) or 0
             if fmt.get("acodec") in (None, "none") and best_audio_size:
                 size += best_audio_size
-            # Keep smallest/reasonable estimate per standard tier
             if height not in heights_seen or (size and (heights_seen[height] == 0 or size < heights_seen[height])):
                 heights_seen[height] = size
 
@@ -162,7 +406,6 @@ def build_format_options(info: dict[str, Any], max_bytes: int) -> list[dict[str,
         options.append({"key": "mp3", "label": "Audio MP3", "kind": "audio", "size": None})
     options.append({"key": "m4a", "label": "Audio M4A", "kind": "audio", "size": None})
 
-    # If extractor returned no video formats and no audio (e.g. direct image post), offer best fallback
     if not options:
         options.append({"key": "best", "label": "Download Media", "kind": "best", "size": None})
     return options[:8]
@@ -225,20 +468,47 @@ def _format_selector_for_key(key: str, *, has_ffmpeg: bool) -> tuple[str, list[d
     return (selector, [], "video")
 
 
-def friendly_ytdlp_error(exc: Exception, max_file_mb: int) -> str:
-    """Convert raw yt-dlp errors into concise, user-friendly guidance."""
-    msg = str(exc)
-    low = msg.lower()
+def friendly_ytdlp_error(
+    exc: Exception,
+    max_file_mb: int,
+    *,
+    platform: str = "the source platform",
+    has_cookies: bool = False,
+    has_proxies: bool = False,
+    has_cobalt: bool = False,
+    is_admin: bool = False,
+) -> str:
+    """Convert raw yt-dlp errors into concise, actionable guidance."""
+    low = str(exc).lower()
     if "file is larger than max-filesize" in low:
         return f"This file exceeds the bot's size limit ({max_file_mb} MB). Try a lower quality or Audio option."
     if "private video" in low or "is private" in low:
         return "This media is private and cannot be downloaded without authorized cookies."
-    if "sign in to confirm" in low or "login required" in low or "cookies" in low:
-        return "This platform requested sign-in or bot verification. Ask the bot admin to configure fresh cookies."
     if "unsupported url" in low:
         return "This URL is not supported for extraction."
-    if "http error 429" in low or "too many requests" in low:
-        return "Rate-limited by the source platform. Please try again in a few minutes."
+    if is_rate_limit_error(exc):
+        base = (
+            f"{platform} rate-limited this server's IP (HTTP 429) after multiple fallback attempts. "
+            "Please wait a few minutes and try again."
+        )
+        if is_admin:
+            tips = []
+            if not has_cookies:
+                tips.append("upload cookies with /setcookies")
+            if not has_proxies:
+                tips.append("set YTDLP_PROXIES")
+            if not has_cobalt:
+                tips.append("or set COBALT_API_URL")
+            if tips:
+                base += f"\n\nAdmin tip: {', '.join(tips)}. Check /diag for runtime status."
+        return base
+    if is_bot_or_auth_error(exc) or "cookies" in low:
+        base = f"{platform} requested sign-in or bot verification on this server IP."
+        if is_admin:
+            base += " Upload fresh cookies via /setcookies or check /diag."
+        else:
+            base += " Ask the bot admin to configure fresh cookies."
+        return base
     if "video unavailable" in low or "not available" in low or "404" in low:
         return "This media is unavailable, deleted, or region-restricted."
     return "Could not extract or download media from this link. Please verify the link is public and try again."
@@ -247,63 +517,126 @@ def friendly_ytdlp_error(exc: Exception, max_file_mb: int) -> str:
 def _probe_sync(
     url: str,
     *,
+    platform: str,
     max_bytes: int,
     max_carousel_items: int,
     cookie_path: Path | None,
+    proxy_pool: ProxyPool | None,
     proxy: str | None,
     socket_timeout: int,
+    force_ipv4: bool,
+    impersonate: str,
+    sleep_requests: float,
+    rate_limits: RateLimitTracker | None,
 ) -> ProbeResult:
-    opts = _base_ydl_opts(cookie_path=cookie_path, proxy=proxy, socket_timeout=socket_timeout)
-    allow_carousel = is_social_carousel_platform(url)
-    opts["noplaylist"] = not allow_carousel
-    if allow_carousel:
-        opts["playlistend"] = max_carousel_items
-    else:
-        opts["extract_flat"] = False
-
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=False)
-        if not info:
-            raise DownloadError("No media metadata returned.")
-
-    entries = [e for e in (info.get("entries") or []) if isinstance(e, dict)]
-    if entries and not allow_carousel:
-        info = entries[0]
-        entries = []
-
-    title = str(info.get("title") or info.get("description") or "Media").strip()[:160]
-    duration = int(info["duration"]) if isinstance(info.get("duration"), (int, float)) else None
-    thumbnail_url = info.get("thumbnail")
-    formats = build_format_options(info, max_bytes=max_bytes)
-
-    return ProbeResult(
-        title=title,
-        duration=duration,
-        thumbnail_url=thumbnail_url if isinstance(thumbnail_url, str) else None,
-        formats=formats,
-        is_carousel=len(entries) > 1,
-        item_count=len(entries) if entries else 1,
+    has_cookies = bool(cookie_path and cookie_path.exists())
+    proxy_candidates = proxy_pool.ordered_candidates(max_items=3) if proxy_pool else [proxy]
+    strategies = build_retry_strategies(
+        url,
+        has_cookies=has_cookies,
+        impersonate=impersonate,
+        proxy_candidates=proxy_candidates,
     )
+    allow_carousel = is_social_carousel_platform(url)
+
+    last_exc: Exception | None = None
+    for idx, strategy in enumerate(strategies):
+        opts = _base_ydl_opts(
+            cookie_path=cookie_path,
+            strategy=strategy,
+            socket_timeout=socket_timeout,
+            force_ipv4=force_ipv4,
+            sleep_requests=sleep_requests,
+        )
+        opts["noplaylist"] = not allow_carousel
+        if allow_carousel:
+            opts["playlistend"] = max_carousel_items
+        else:
+            opts["extract_flat"] = False
+
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+                if not info:
+                    raise DownloadError("No media metadata returned.")
+            if proxy_pool:
+                proxy_pool.mark_success(strategy.proxy)
+            if rate_limits:
+                rate_limits.record_success(platform)
+            if idx > 0:
+                logger.info("Probe succeeded for %s using fallback strategy '%s'", platform, strategy.name)
+
+            entries = [e for e in (info.get("entries") or []) if isinstance(e, dict)]
+            if entries and not allow_carousel:
+                info = entries[0]
+                entries = []
+
+            title = str(info.get("title") or info.get("description") or "Media").strip()[:160]
+            duration = int(info["duration"]) if isinstance(info.get("duration"), (int, float)) else None
+            thumbnail_url = info.get("thumbnail")
+            formats = build_format_options(info, max_bytes=max_bytes)
+
+            return ProbeResult(
+                title=title,
+                duration=duration,
+                thumbnail_url=thumbnail_url if isinstance(thumbnail_url, str) else None,
+                formats=formats,
+                is_carousel=len(entries) > 1,
+                item_count=len(entries) if entries else 1,
+            )
+        except Exception as exc:
+            last_exc = exc
+            if is_rate_limit_error(exc):
+                if proxy_pool:
+                    proxy_pool.mark_rate_limited(strategy.proxy)
+                if rate_limits:
+                    rate_limits.record_429(platform)
+            if idx + 1 >= len(strategies) or not is_retryable_error(exc):
+                raise
+            delay = min(3.5, 0.7 * (1.7**idx)) + random.uniform(0.1, 0.4)
+            logger.info(
+                "Probe attempt '%s' failed for %s (%s); retrying next strategy in %.1fs",
+                strategy.name,
+                platform,
+                type(exc).__name__,
+                delay,
+            )
+            _sleep_cancelable(delay, None)
+
+    assert last_exc is not None
+    raise last_exc
 
 
 async def probe_url(
     url: str,
     *,
+    platform: str = "Web Media",
     max_bytes: int,
     max_carousel_items: int = 10,
     cookie_path: Path | None = None,
+    proxy_pool: ProxyPool | None = None,
     proxy: str | None = None,
     socket_timeout: int = 30,
+    force_ipv4: bool = True,
+    impersonate: str = "chrome",
+    sleep_requests: float = 0.5,
+    rate_limits: RateLimitTracker | None = None,
 ) -> ProbeResult:
-    """Extract metadata and selectable formats in a worker thread."""
+    """Extract metadata and selectable formats in a worker thread with anti-429 fallbacks."""
     return await asyncio.to_thread(
         _probe_sync,
         url,
+        platform=platform,
         max_bytes=max_bytes,
         max_carousel_items=max_carousel_items,
         cookie_path=cookie_path,
+        proxy_pool=proxy_pool,
         proxy=proxy,
         socket_timeout=socket_timeout,
+        force_ipv4=force_ipv4,
+        impersonate=impersonate,
+        sleep_requests=sleep_requests,
+        rate_limits=rate_limits,
     )
 
 
@@ -314,6 +647,12 @@ def _find_thumbnail(job_dir: Path, stem: str | None = None) -> Path | None:
             if candidate.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"} and candidate.is_file():
                 return candidate
     return None
+
+
+def _clear_job_dir(job_dir: Path) -> None:
+    for entry in job_dir.iterdir():
+        if entry.is_file():
+            entry.unlink(missing_ok=True)
 
 
 def _collect_media_items(
@@ -380,7 +719,6 @@ def _collect_media_items(
             )
         )
 
-    # Fallback scan if yt-dlp postprocessor renamed output file unexpectedly
     if not items:
         media_files = sorted(
             p
@@ -389,7 +727,6 @@ def _collect_media_items(
             and p.suffix.lower() not in {".part", ".ytdl", ".temp", ".info.json", ".description"}
             and not p.name.startswith("tg_thumb")
         )
-        # Prefer non-image files when downloading video/audio
         if preferred_kind in {"video", "audio", "document"}:
             non_img = [p for p in media_files if classify_extension(p.name) != "photo"]
             if non_img:
@@ -414,18 +751,32 @@ def _collect_media_items(
 def _download_sync(
     url: str,
     *,
+    platform: str,
     job_dir: Path,
     format_key: str,
     max_bytes: int,
     max_carousel_items: int,
     cookie_path: Path | None,
+    proxy_pool: ProxyPool | None,
     proxy: str | None,
     socket_timeout: int,
+    force_ipv4: bool,
+    impersonate: str,
+    sleep_requests: float,
+    rate_limits: RateLimitTracker | None,
     cancel_event: Any,
     progress_callback: Callable[[int, int, float | None, float | None], None] | None,
 ) -> list[MediaItem]:
     has_ffmpeg = _has_ffmpeg()
     selector, postprocessors, upload_kind = _format_selector_for_key(format_key, has_ffmpeg=has_ffmpeg)
+    has_cookies = bool(cookie_path and cookie_path.exists())
+    proxy_candidates = proxy_pool.ordered_candidates(max_items=3) if proxy_pool else [proxy]
+    strategies = build_retry_strategies(
+        url,
+        has_cookies=has_cookies,
+        impersonate=impersonate,
+        proxy_candidates=proxy_candidates,
+    )
 
     def _hook(status: dict[str, Any]) -> None:
         if cancel_event is not None and cancel_event.is_set():
@@ -444,56 +795,102 @@ def _download_sync(
                 float(eta) if isinstance(eta, (int, float)) else None,
             )
 
-    opts = _base_ydl_opts(cookie_path=cookie_path, proxy=proxy, socket_timeout=socket_timeout)
-    opts.update(
-        {
-            "format": selector,
-            "paths": {"home": str(job_dir)},
-            "outtmpl": "%(title).80B [%(id)s].%(ext)s",
-            "max_filesize": max_bytes,
-            "noplaylist": format_key != "carousel",
-            "writethumbnail": upload_kind in {"video", "audio"},
-            "progress_hooks": [_hook],
-            "postprocessors": postprocessors,
-            "merge_output_format": "mp4" if (has_ffmpeg and upload_kind in {"video", "document"}) else None,
-        }
-    )
-    if format_key == "carousel":
-        opts["playlistend"] = max_carousel_items
+    last_exc: Exception | None = None
+    for idx, strategy in enumerate(strategies):
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("Download cancelled by user.")
 
-    # Drop None values so yt-dlp doesn't complain
-    opts = {k: v for k, v in opts.items() if v is not None}
+        opts = _base_ydl_opts(
+            cookie_path=cookie_path,
+            strategy=strategy,
+            socket_timeout=socket_timeout,
+            force_ipv4=force_ipv4,
+            sleep_requests=sleep_requests,
+        )
+        opts.update(
+            {
+                "format": selector,
+                "paths": {"home": str(job_dir)},
+                "outtmpl": "%(title).80B [%(id)s].%(ext)s",
+                "max_filesize": max_bytes,
+                "noplaylist": format_key != "carousel",
+                "writethumbnail": upload_kind in {"video", "audio"},
+                "progress_hooks": [_hook],
+                "postprocessors": postprocessors,
+                "merge_output_format": "mp4" if (has_ffmpeg and upload_kind in {"video", "document"}) else None,
+            }
+        )
+        if format_key == "carousel":
+            opts["playlistend"] = max_carousel_items
+        opts = {k: v for k, v in opts.items() if v is not None}
 
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        if not info:
-            raise DownloadError("Download completed without output metadata.")
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                if not info:
+                    raise DownloadError("Download completed without output metadata.")
 
-    fallback_title = sanitize_filename(str(info.get("title") or "Media"), fallback="media")
-    items = _collect_media_items(job_dir, info, upload_kind, fallback_title)
-    if not items:
-        raise DownloadError("No output file was produced.")
+            fallback_title = sanitize_filename(str(info.get("title") or "Media"), fallback="media")
+            items = _collect_media_items(job_dir, info, upload_kind, fallback_title)
+            if not items:
+                raise DownloadError("No output file was produced.")
+            for item in items:
+                if item.size_bytes > max_bytes:
+                    raise DownloadError("File is larger than max-filesize")
 
-    for item in items:
-        if item.size_bytes > max_bytes:
-            raise DownloadError("File is larger than max-filesize")
-    return items
+            if proxy_pool:
+                proxy_pool.mark_success(strategy.proxy)
+            if rate_limits:
+                rate_limits.record_success(platform)
+            if idx > 0:
+                logger.info("Download succeeded for %s using fallback strategy '%s'", platform, strategy.name)
+            return items
+        except DownloadCancelledError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            if is_rate_limit_error(exc):
+                if proxy_pool:
+                    proxy_pool.mark_rate_limited(strategy.proxy)
+                if rate_limits:
+                    rate_limits.record_429(platform)
+            if idx + 1 >= len(strategies) or not is_retryable_error(exc):
+                raise
+            _clear_job_dir(job_dir)
+            delay = min(3.5, 0.8 * (1.7**idx)) + random.uniform(0.1, 0.4)
+            logger.info(
+                "Download attempt '%s' failed for %s (%s); retrying next strategy in %.1fs",
+                strategy.name,
+                platform,
+                type(exc).__name__,
+                delay,
+            )
+            _sleep_cancelable(delay, cancel_event)
+
+    assert last_exc is not None
+    raise last_exc
 
 
 async def download_with_ytdlp(
     url: str,
     *,
+    platform: str = "Web Media",
     job_dir: Path,
     format_key: str,
     max_bytes: int,
     max_carousel_items: int = 10,
     cookie_path: Path | None = None,
+    proxy_pool: ProxyPool | None = None,
     proxy: str | None = None,
     socket_timeout: int = 30,
+    force_ipv4: bool = True,
+    impersonate: str = "chrome",
+    sleep_requests: float = 0.5,
+    rate_limits: RateLimitTracker | None = None,
     cancel_event: Any = None,
     async_progress: Callable[[int, int, float | None, float | None], Any] | None = None,
 ) -> list[MediaItem]:
-    """Download media with yt-dlp in a thread executor and bridge progress safely."""
+    """Download media with yt-dlp in a thread executor with anti-429 fallbacks."""
     loop = asyncio.get_running_loop()
 
     def _bridge(current: int, total: int, speed: float | None, eta: float | None) -> None:
@@ -504,13 +901,19 @@ async def download_with_ytdlp(
     return await asyncio.to_thread(
         _download_sync,
         url,
+        platform=platform,
         job_dir=job_dir,
         format_key=format_key,
         max_bytes=max_bytes,
         max_carousel_items=max_carousel_items,
         cookie_path=cookie_path,
+        proxy_pool=proxy_pool,
         proxy=proxy,
         socket_timeout=socket_timeout,
+        force_ipv4=force_ipv4,
+        impersonate=impersonate,
+        sleep_requests=sleep_requests,
+        rate_limits=rate_limits,
         cancel_event=cancel_event,
         progress_callback=_bridge if async_progress else None,
     )

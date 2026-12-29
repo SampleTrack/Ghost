@@ -14,6 +14,7 @@ from pyrogram.errors import FloodWait, InputUserDeactivated, PeerIdInvalid, User
 from pyrogram.types import Message
 
 from bot.config import normalize_channel_ref
+from bot.downloaders.ytdlp_engine import get_runtime_capabilities
 from bot.utils.formatting import escape_html, format_bytes, format_duration
 from bot.version import SCHEMA_VERSION, get_version_label
 
@@ -43,6 +44,12 @@ async def cmd_stats(client: Client, message: Message) -> None:
     settings_doc = await state.db.settings.get()
     rss_mb = round(psutil.Process().memory_info().rss / (1024 * 1024), 1)
     cookie_status = state.cookies.status
+    rl = state.rate_limits.snapshot()
+    rl_line = (
+        ", ".join(f"{p}:{v['hits']}" for p, v in rl.items())
+        if rl
+        else "None"
+    )
 
     await message.reply_text(
         "<b>Bot Statistics</b>\n\n"
@@ -56,7 +63,41 @@ async def cmd_stats(client: Client, message: Message) -> None:
         f"MongoDB Size: <code>{summary['storage_mb']} MB / 512 MB</code>\n\n"
         f"Maintenance: <code>{'ON' if settings_doc.get('maintenance_mode') else 'OFF'}</code>\n"
         f"Force-Sub: <code>{escape_html(str(settings_doc.get('force_sub_channel') or 'Off'))}</code>\n"
-        f"Cookies: <code>{cookie_status['source']} ({cookie_status['entries']} entries)</code>"
+        f"Cookies: <code>{cookie_status['source']} ({cookie_status['entries']} entries)</code>\n"
+        f"429 Hits: <code>{escape_html(rl_line)}</code>"
+    )
+
+
+@Client.on_message(filters.command("diag"))
+async def cmd_diag(client: Client, message: Message) -> None:
+    if not _is_admin(client, message):
+        return
+    state = _state(client)
+    caps = get_runtime_capabilities()
+    cookie_status = state.cookies.status
+    proxy_total = len(state.proxy_pool)
+    proxy_ok = state.proxy_pool.healthy_count()
+    rl = state.rate_limits.snapshot()
+    rl_block = (
+        "\n".join(f"• {escape_html(p)}: <code>{v['hits']}</code> hits (streak <code>{v['consecutive']}</code>)" for p, v in rl.items())
+        if rl
+        else "• None since startup"
+    )
+
+    await message.reply_text(
+        "<b>Runtime &amp; Anti-429 Diagnostics</b>\n\n"
+        f"FFmpeg: <code>{'OK' if caps['ffmpeg'] else 'Missing (switch Render to Docker!)'}</code>\n"
+        f"Deno JS: <code>{'OK' if caps['deno'] else 'Missing (switch Render to Docker!)'}</code>\n"
+        f"curl_cffi: <code>{'OK' if caps['curl_cffi'] else 'Missing'}</code>\n"
+        f"Force IPv4: <code>{state.config.ytdlp_force_ipv4}</code>\n"
+        f"Impersonate: <code>{escape_html(state.config.ytdlp_impersonate)}</code>\n"
+        f"Request Pacing: <code>{state.config.ytdlp_sleep_requests}s</code>\n"
+        f"Cookies: <code>{cookie_status['source']} ({cookie_status['entries']} entries)</code>\n"
+        f"Proxy Pool: <code>{proxy_ok}/{proxy_total} healthy</code>\n"
+        f"Cobalt Fallback: <code>{'Configured' if state.config.cobalt_api_url else 'Off'}</code>\n"
+        f"Probe Cache: <code>{len(state.probe_cache)} entries</code>\n\n"
+        "<b>429 Events by Platform</b>\n"
+        f"{rl_block}"
     )
 
 

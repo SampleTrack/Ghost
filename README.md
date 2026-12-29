@@ -50,7 +50,8 @@ Built for **MongoDB Atlas M0** and **Render Free Tier** with strict **Semantic V
 ### Admin Commands (`ADMIN_IDS` only)
 | Command | Description |
 |---|---|
-| `/stats` | Users, downloads, cache count, MongoDB storage vs 512 MB cap, RAM, active jobs |
+| `/stats` | Users, downloads, cache count, MongoDB storage vs 512 MB cap, RAM, active jobs, 429 hits |
+| `/diag` | Runtime & anti-429 diagnostics (`ffmpeg`, `deno`, `curl_cffi`, IPv4, impersonation, cookies, proxies, Cobalt) |
 | `/broadcast` | Reply to any message to broadcast it to all active users (FloodWait-safe) |
 | `/ban <user_id> [reason]` | Ban a user from downloading |
 | `/unban <user_id>` | Remove a user ban |
@@ -60,6 +61,20 @@ Built for **MongoDB Atlas M0** and **Render Free Tier** with strict **Semantic V
 | `/setcookies` | Reply to a Netscape `cookies.txt` file to save/activate cookies in MongoDB |
 | `/cookiestatus` | Check active cookie source and entry count (never exposes values) |
 | `/clearcookies` | Wipe cookies from memory, disk, and MongoDB |
+
+---
+
+## Handling HTTP 429 ("Too Many Requests")
+
+Cloud hosts like Render share datacenter IPs that YouTube, Instagram, and TikTok aggressively rate-limit. Starting in **`v1.1.0`**, the bot automatically runs a multi-layer defense:
+
+1. **Cache-first probing** — Already-downloaded URLs reply from MongoDB `media_cache` (plus a 15-min in-memory probe cache) with **zero** upstream requests.
+2. **TLS/JA3 browser impersonation** — `yt-dlp[default,curl-cffi]` impersonates Chrome/Safari (`YTDLP_IMPERSONATE=chrome`).
+3. **Force IPv4 + pacing + retry ladder** — Uses IPv4 (`YTDLP_FORCE_IPV4=true`), request pacing (`YTDLP_SLEEP_REQUESTS=0.5`), YouTube client rotation (`tv`/`mweb`, `web_safari`/`web_embedded`, anonymous `android_vr`), and anonymous fallback if cookies get challenged.
+4. **Proxy pool rotation** — Set `YTDLP_PROXIES` (comma/newline-separated) to rotate proxies and automatically quarantine any proxy that returns 429 for 120s.
+5. **Optional Cobalt fallback** — Set `COBALT_API_URL` (and optional `COBALT_API_KEY`) to fall back to your own self-hosted [imputnet/cobalt](https://github.com/imputnet/cobalt) instance when `yt-dlp` hits 429/bot checks.
+
+If a shared cloud IP is hard-banned, run `/diag` to verify `ffmpeg`/`deno`/`curl_cffi`, then combine `/setcookies` (from a secondary account) with `YTDLP_PROXIES` (a clean/residential proxy) or a self-hosted `COBALT_API_URL`.
 
 ---
 
@@ -100,7 +115,7 @@ docker run --rm --env-file .env -p 8080:8080 tg-media-downloader:local
 1. Push this repository to GitHub (already hosted at `SampleTrack/telegram-media-downloader-bot`).
 2. In Render Dashboard, click **New → Blueprint** and select this repository (`render.yaml` is pre-configured as a free-tier Docker web service with `healthCheckPath: /health`).
 3. Fill in the secret environment variables (`API_ID`, `API_HASH`, `BOT_TOKEN`, `MONGO_URI`, `ADMIN_IDS`, and optional `LOG_CHANNEL_ID` / `FORCE_SUB_CHANNEL` / `COOKIES_BASE64`).
-4. Deploy. Verify `https://<your-service>.onrender.com/health` returns JSON with `"status": "ok"` and `"version": "1.0.0"`.
+4. Deploy. Verify `https://<your-service>.onrender.com/health` returns JSON with `"status": "ok"` and `"version": "1.1.0"`.
 5. *(Optional)* Add `https://<your-service>.onrender.com/health` to UptimeRobot (5–10 min interval) so the free web service stays awake.
 
 > **Using Cookies Safely:** If YouTube or Instagram requires authentication from Render's datacenter IP, export a Netscape `cookies.txt` file from a **dedicated secondary account**, encode it via `base64 -w0 cookies.txt` into `COOKIES_BASE64` (or send it to your bot and reply with `/setcookies`), and immediately delete the chat message.
@@ -131,7 +146,13 @@ See [`.env.example`](.env.example) for the full template.
 | `CACHE_TTL_DAYS` | No | `30` | Auto-expire cache entries after N days |
 | `PENDING_TTL_MINUTES` | No | `15` | Auto-expire format picker tokens after N min |
 | `COOKIES_BASE64` | No | empty | Optional base64-encoded Netscape `cookies.txt` |
-| `YTDLP_PROXY` | No | empty | Optional HTTP/SOCKS proxy for `yt-dlp` |
+| `YTDLP_PROXY` | No | empty | Optional single HTTP/SOCKS proxy for `yt-dlp` |
+| `YTDLP_PROXIES` | No | empty | Optional comma/newline-separated proxy pool for rotation |
+| `YTDLP_FORCE_IPV4` | No | `true` | Force IPv4 in `yt-dlp` (helps avoid IPv6 subnet 429 bans) |
+| `YTDLP_IMPERSONATE` | No | `chrome` | Browser TLS impersonation client (`chrome`, `safari`, or `none`) |
+| `YTDLP_SLEEP_REQUESTS` | No | `0.5` | Delay (seconds) between `yt-dlp` extractor requests |
+| `COBALT_API_URL` | No | empty | Optional self-hosted Cobalt v10/v11 API fallback URL |
+| `COBALT_API_KEY` | No | empty | Optional API key for `COBALT_API_URL` |
 | `PORT` | No | `8080` | Health HTTP server port |
 | `LOG_LEVEL` | No | `INFO` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 

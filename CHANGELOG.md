@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-29
+
+### Added
+- **Multi-layer HTTP 429 & anti-bot resilience suite**:
+  - `curl-cffi` TLS/JA3 browser impersonation via `yt-dlp[default,curl-cffi]==2026.12.12` (configurable via `YTDLP_IMPERSONATE`, default `chrome`).
+  - `force_ipv4` (`YTDLP_FORCE_IPV4=true`), request pacing (`YTDLP_SLEEP_REQUESTS=0.5`), and exponential `retry_sleep_functions`.
+  - Automatic platform-specific retry ladder in `ytdlp_engine.py` with YouTube player-client rotation (`tv`/`mweb`, `web_safari`/`web_embedded`, anonymous `android_vr`), alternate impersonation (`safari`), and anonymous fallback when cookies trigger 429/bot checks.
+  - Rotating `ProxyPool` (`YTDLP_PROXIES`, comma/whitespace-separated, backward-compatible with `YTDLP_PROXY`) with automatic 120s cooldown quarantine on HTTP 429.
+  - Cache-first MongoDB probe lookup (`url_hash` sparse index + `CacheRepository.find_by_url`) and bounded 15-minute in-memory `TTLCache` for probe results (zero upstream hits for repeat links).
+  - Optional self-hosted Cobalt v10/v11 API fallback (`COBALT_API_URL`, `COBALT_API_KEY`) in `bot/downloaders/cobalt_engine.py` with SSRF checks and streaming size enforcement.
+  - Admin `/diag` command (and 429 summary in `/stats`) showing `ffmpeg`, `deno`, `curl_cffi`, IPv4, impersonation, cookies, proxy health, Cobalt status, probe cache size, and per-platform 429 counters.
+- Added unit tests in `tests/test_resilience.py` and `tests/test_cobalt.py`.
+
+### Changed
+- Improved `friendly_ytdlp_error()` to name the affected platform and give admins actionable hints (`/setcookies`, `YTDLP_PROXIES`, `COBALT_API_URL`, `/diag`).
+
 ## [1.0.2] - 2026-12-29
 
 ### Fixed

@@ -46,6 +46,18 @@ services:
         sync: false
       - key: YTDLP_PROXY
         sync: false
+      - key: YTDLP_PROXIES
+        sync: false
+      - key: YTDLP_FORCE_IPV4
+        value: "true"
+      - key: YTDLP_IMPERSONATE
+        value: chrome
+      - key: YTDLP_SLEEP_REQUESTS
+        value: "0.5"
+      - key: COBALT_API_URL
+        sync: false
+      - key: COBALT_API_KEY
+        sync: false
       - key: LOG_LEVEL
         value: INFO
       - key: PORT
