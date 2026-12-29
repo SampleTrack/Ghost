@@ -7,6 +7,7 @@ import logging
 import random
 import re
 import shutil
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -74,8 +75,19 @@ class RetryStrategy:
     youtube_clients: tuple[str, ...] | None = None
 
 
+def _find_deno_path() -> str | None:
+    on_path = shutil.which("deno")
+    if on_path:
+        return on_path
+    exe_dir = Path(sys.executable).parent
+    for candidate in (exe_dir / "deno", exe_dir / "deno.exe"):
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
 def _has_deno() -> bool:
-    return shutil.which("deno") is not None
+    return _find_deno_path() is not None
 
 
 def _has_ffmpeg() -> bool:
@@ -201,6 +213,10 @@ def is_retryable_error(exc: Exception) -> bool:
             "requested format is not available",
             "unable to download webpage",
             "unable to extract",
+            "failed to extract",
+            "player response",
+            "initial data",
+            "drm protected",
             "impersonat",
             "http error 400",
             "http error 5",
@@ -232,9 +248,27 @@ def build_retry_strategies(
         )
         strategies.append(
             RetryStrategy(
+                "yt-android-vr-visionos",
+                use_cookies=False,
+                proxy=proxies[1] if len(proxies) > 1 else primary_proxy,
+                impersonate_client=None,
+                youtube_clients=("android_vr", "visionos"),
+            )
+        )
+        strategies.append(
+            RetryStrategy(
+                "yt-visionos",
+                use_cookies=False,
+                proxy=proxies[-1],
+                impersonate_client=None,
+                youtube_clients=("visionos",),
+            )
+        )
+        strategies.append(
+            RetryStrategy(
                 "yt-tv-mweb",
                 use_cookies=has_cookies,
-                proxy=proxies[1] if len(proxies) > 1 else primary_proxy,
+                proxy=proxies[-1],
                 impersonate_client=None,
                 youtube_clients=("tv", "mweb"),
             )
@@ -246,15 +280,6 @@ def build_retry_strategies(
                 proxy=proxies[-1],
                 impersonate_client=None,
                 youtube_clients=("web_safari", "web_embedded"),
-            )
-        )
-        strategies.append(
-            RetryStrategy(
-                "yt-android-vr",
-                use_cookies=False,
-                proxy=proxies[-1],
-                impersonate_client=None,
-                youtube_clients=("android_vr",),
             )
         )
         if imp:
@@ -355,8 +380,9 @@ def _base_ydl_opts(
         opts["cookiefile"] = str(cookie_path)
     if chosen_proxy:
         opts["proxy"] = chosen_proxy
-    if _has_deno():
-        opts["js_runtimes"] = {"deno": {}}
+    deno_path = _find_deno_path()
+    if deno_path:
+        opts["js_runtimes"] = {"deno": {"path": deno_path}}
 
     target = _make_impersonate_target(strategy.impersonate_client if strategy else None)
     if target is not None:

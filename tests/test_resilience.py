@@ -65,8 +65,9 @@ def test_retry_strategy_ladders() -> None:
     )
     assert yt_strats[0].name == "yt-primary"
     assert yt_strats[0].impersonate_client is None  # plain Python IPv4 first (fast DNS)
+    assert yt_strats[1].youtube_clients == ("android_vr", "visionos")
+    assert any(s.youtube_clients == ("visionos",) and not s.use_cookies for s in yt_strats)
     assert any(s.youtube_clients == ("tv", "mweb") for s in yt_strats)
-    assert any(s.youtube_clients == ("android_vr",) and not s.use_cookies for s in yt_strats)
     assert yt_strats[-1].impersonate_client == "chrome"  # curl_cffi fallback only
 
     ig_strats = build_retry_strategies(
@@ -88,6 +89,8 @@ def test_error_classification_and_messages() -> None:
     assert is_retryable_error(e429)
     assert is_retryable_error(RuntimeError("Failed to perform, curl: (6) Could not resolve host"))
     assert is_retryable_error(RuntimeError("WARNING: Instagram API is not granting access"))
+    assert is_retryable_error(RuntimeError("ERROR: [youtube] A_fZnOwpj-s: Failed to extract any player response"))
+    assert is_retryable_error(RuntimeError("ERROR: [youtube] A_fZnOwpj-s: This video is DRM protected"))
     assert not is_retryable_error(RuntimeError("Private video"))
     assert not is_retryable_error(RuntimeError("File is larger than max-filesize"))
 

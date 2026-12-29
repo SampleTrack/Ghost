@@ -2,8 +2,8 @@
 # [fast] installs kuricrypt (Rust crypto) + uvloop on Linux/macOS
 Kurigram[fast]==2.2.28
 
-# Multi-platform media extractor (includes yt-dlp-ejs, mutagen, brotli, certifi, pycryptodomex, curl-cffi impersonation)
-yt-dlp[default,curl-cffi]==2026.12.12
+# Multi-platform media extractor (includes yt-dlp-ejs, mutagen, brotli, certifi, pycryptodomex, curl-cffi, deno)
+yt-dlp[default,curl-cffi,deno]==2026.12.12
 
 # MongoDB async driver (Atlas M0 friendly)
 motor==3.7.1

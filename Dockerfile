@@ -1,5 +1,3 @@
-FROM denoland/deno:bin AS deno
-
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -14,9 +12,6 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
     && rm -rf /var/lib/apt/lists/*
-
-# Include Deno JS runtime for YouTube JavaScript challenges in yt-dlp
-COPY --from=deno /deno /usr/local/bin/deno
 
 WORKDIR /app
 

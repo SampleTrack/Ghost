@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-29
+
+### Fixed
+- **Bundled Deno JS runtime via PyPI (`yt-dlp[default,curl-cffi,deno]==2026.12.12`)**: Native Python Render services now get `Deno JS: OK` automatically without switching to Docker. Removed duplicate `denoland/deno` copy from `Dockerfile`.
+- Added `_find_deno_path()` checking both `PATH` and `sys.executable`'s directory (`.venv/bin/deno`) and passed explicit `{"deno": {"path": deno_path}}` to `yt-dlp`.
+- Added `"failed to extract"`, `"player response"`, `"initial data"`, and `"drm protected"` to `is_retryable_error()` so the YouTube fallback ladder no longer aborts on Attempt 1.
+- Promoted `("android_vr", "visionos")` and `("visionos",)` ahead of `tv,mweb` and `web_safari,web_embedded` in the YouTube strategy ladder (verified live against `A_fZnOwpj-s` returning 42–43 formats in `1.2–1.9s`).
+
 ## [1.1.1] - 2026-12-29
 
 ### Fixed
