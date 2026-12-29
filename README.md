@@ -70,7 +70,7 @@ Cloud hosts like Render share datacenter IPs that YouTube, Instagram, and TikTok
 
 1. **Cache-first probing** — Already-downloaded URLs reply from MongoDB `media_cache` (plus a 15-min in-memory probe cache) with **zero** upstream requests.
 2. **TLS/JA3 browser impersonation** — `yt-dlp[default,curl-cffi]` impersonates Chrome/Safari (`YTDLP_IMPERSONATE=chrome`).
-3. **Force IPv4 + pacing + retry ladder** — Uses IPv4 (`YTDLP_FORCE_IPV4=true`), request pacing (`YTDLP_SLEEP_REQUESTS=0.5`), YouTube client rotation (`tv`/`mweb`, `web_safari`/`web_embedded`, anonymous `android_vr`), and anonymous fallback if cookies get challenged.
+3. **Force IPv4 + pacing + retry ladder** — Uses IPv4 (`YTDLP_FORCE_IPV4=true`), request pacing (`YTDLP_SLEEP_REQUESTS=0.0`), YouTube client rotation (`tv`/`mweb`, `web_safari`/`web_embedded`, anonymous `android_vr`), and anonymous fallback if cookies get challenged.
 4. **Proxy pool rotation** — Set `YTDLP_PROXIES` (comma/newline-separated) to rotate proxies and automatically quarantine any proxy that returns 429 for 120s.
 5. **Optional Cobalt fallback** — Set `COBALT_API_URL` (and optional `COBALT_API_KEY`) to fall back to your own self-hosted [imputnet/cobalt](https://github.com/imputnet/cobalt) instance when `yt-dlp` hits 429/bot checks.
 
@@ -150,7 +150,7 @@ See [`.env.example`](.env.example) for the full template.
 | `YTDLP_PROXIES` | No | empty | Optional comma/newline-separated proxy pool for rotation |
 | `YTDLP_FORCE_IPV4` | No | `true` | Force IPv4 in `yt-dlp` (helps avoid IPv6 subnet 429 bans) |
 | `YTDLP_IMPERSONATE` | No | `chrome` | Browser TLS impersonation client (`chrome`, `safari`, or `none`) |
-| `YTDLP_SLEEP_REQUESTS` | No | `0.5` | Delay (seconds) between `yt-dlp` extractor requests |
+| `YTDLP_SLEEP_REQUESTS` | No | `0.0` | Delay (seconds) between `yt-dlp` extractor requests |
 | `COBALT_API_URL` | No | empty | Optional self-hosted Cobalt v10/v11 API fallback URL |
 | `COBALT_API_KEY` | No | empty | Optional API key for `COBALT_API_URL` |
 | `PORT` | No | `8080` | Health HTTP server port |

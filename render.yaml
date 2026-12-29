@@ -53,7 +53,7 @@ services:
       - key: YTDLP_IMPERSONATE
         value: chrome
       - key: YTDLP_SLEEP_REQUESTS
-        value: "0.5"
+        value: "0.0"
       - key: COBALT_API_URL
         sync: false
       - key: COBALT_API_KEY

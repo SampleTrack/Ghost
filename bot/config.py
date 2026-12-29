@@ -144,7 +144,7 @@ class Settings:
     ytdlp_proxies: tuple[str, ...] = ()
     ytdlp_force_ipv4: bool = True
     ytdlp_impersonate: str = "chrome"
-    ytdlp_sleep_requests: float = 0.5
+    ytdlp_sleep_requests: float = 0.0
     cobalt_api_url: str | None = None
     cobalt_api_key: str | None = None
     direct_timeout_seconds: int = 120
@@ -241,7 +241,7 @@ def load_settings(*, load_env_file: bool = True) -> Settings:
         ytdlp_proxies=ytdlp_proxies,
         ytdlp_force_ipv4=_parse_bool("YTDLP_FORCE_IPV4", default=True),
         ytdlp_impersonate=ytdlp_impersonate,
-        ytdlp_sleep_requests=_parse_float("YTDLP_SLEEP_REQUESTS", 0.5, min_value=0.0, max_value=10.0),
+        ytdlp_sleep_requests=_parse_float("YTDLP_SLEEP_REQUESTS", 0.0, min_value=0.0, max_value=10.0),
         cobalt_api_url=cobalt_api_url,
         cobalt_api_key=cobalt_api_key,
         direct_timeout_seconds=_parse_int("DIRECT_TIMEOUT_SECONDS", 120, min_value=10, max_value=900),

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-29
+
+### Fixed
+- **30–60× faster YouTube/Instagram probing:** Switched `build_retry_strategies()` to try fast native Python IPv4 (`~1.1s`) **first** and use `curl_cffi` impersonation only as a fallback, avoiding `curl: (6)` c-ares DNS timeout stalls (`31–61s`) observed in containerized Linux environments.
+- Set default `YTDLP_SLEEP_REQUESTS` from `0.5` to `0.0` so single probes don't pause repeatedly before every API call (retry backoff still paces failed attempts).
+- Expanded `is_retryable_error()` to catch `curl:` / DNS / SSL / `Instagram API is not granting access` / `empty media response` / `unable to extract` / `HTTP 400` errors so the fallback ladder actually runs.
+- Replaced the opaque catch-all error message in `friendly_ytdlp_error()` with ANSI-stripped, URL-redacted real error summaries plus dedicated DNS/network and format-unavailable guidance.
+
 ## [1.1.0] - 2026-12-29
 
 ### Added

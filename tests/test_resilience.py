@@ -64,8 +64,10 @@ def test_retry_strategy_ladders() -> None:
         proxy_candidates=["http://p1:8080", "http://p2:8080"],
     )
     assert yt_strats[0].name == "yt-primary"
+    assert yt_strats[0].impersonate_client is None  # plain Python IPv4 first (fast DNS)
     assert any(s.youtube_clients == ("tv", "mweb") for s in yt_strats)
     assert any(s.youtube_clients == ("android_vr",) and not s.use_cookies for s in yt_strats)
+    assert yt_strats[-1].impersonate_client == "chrome"  # curl_cffi fallback only
 
     ig_strats = build_retry_strategies(
         "https://www.instagram.com/reel/XYZ/",
@@ -73,16 +75,19 @@ def test_retry_strategy_ladders() -> None:
         impersonate="chrome",
         proxy_candidates=["http://p1:8080", "http://p2:8080"],
     )
-    assert ig_strats[0].impersonate_client == "chrome"
+    assert ig_strats[0].impersonate_client is None
     assert any(s.proxy == "http://p2:8080" for s in ig_strats)
-    assert any(s.impersonate_client == "safari" for s in ig_strats)
     assert any(not s.use_cookies for s in ig_strats)
+    assert any(s.impersonate_client == "chrome" for s in ig_strats)
+    assert any(s.impersonate_client == "safari" for s in ig_strats)
 
 
 def test_error_classification_and_messages() -> None:
     e429 = RuntimeError("ERROR: HTTP Error 429: Too Many Requests")
     assert is_rate_limit_error(e429)
     assert is_retryable_error(e429)
+    assert is_retryable_error(RuntimeError("Failed to perform, curl: (6) Could not resolve host"))
+    assert is_retryable_error(RuntimeError("WARNING: Instagram API is not granting access"))
     assert not is_retryable_error(RuntimeError("Private video"))
     assert not is_retryable_error(RuntimeError("File is larger than max-filesize"))
 
@@ -98,3 +103,20 @@ def test_error_classification_and_messages() -> None:
     )
     assert "Instagram" in user_msg
     assert "/setcookies" not in user_msg
+
+    dns_msg = friendly_ytdlp_error(
+        RuntimeError("\x1b[0;31mERROR:\x1b[0m curl: (6) Could not resolve host https://example.com/?t=secret"),
+        200,
+        platform="YouTube",
+    )
+    assert "DNS" in dns_msg
+    assert "\x1b" not in dns_msg
+    assert "secret" not in dns_msg
+
+    unknown_msg = friendly_ytdlp_error(
+        RuntimeError("ERROR: Weird extractor failure 123"),
+        200,
+        platform="Instagram",
+    )
+    assert "Weird extractor failure 123" in unknown_msg
+    assert "Instagram" in unknown_msg

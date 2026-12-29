@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import re
 import shutil
 import time
 from collections.abc import Callable
@@ -21,6 +22,9 @@ from bot.downloaders.detector import classify_extension, is_social_carousel_plat
 from bot.utils.formatting import format_bytes, sanitize_filename
 
 logger = logging.getLogger(__name__)
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+URL_IN_ERR_RE = re.compile(r"https?://\S+")
 
 DESKTOP_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -106,6 +110,17 @@ def get_runtime_capabilities() -> dict[str, bool]:
     }
 
 
+def sanitize_error_detail(exc: Exception, *, max_len: int = 200) -> str:
+    """Return a compact, safe one-line summary of a yt-dlp error without ANSI codes or URLs."""
+    raw = ANSI_RE.sub("", str(exc))
+    raw = raw.replace("ERROR:", "").strip()
+    raw = URL_IN_ERR_RE.sub("[url]", raw)
+    raw = re.sub(r"\s+", " ", raw)
+    if len(raw) > max_len:
+        raw = raw[: max_len - 1].rstrip() + "…"
+    return raw or type(exc).__name__
+
+
 def is_youtube_url(url: str) -> bool:
     host = (urlsplit(url).hostname or "").lower().rstrip(".")
     return any(
@@ -139,6 +154,27 @@ def is_bot_or_auth_error(exc: Exception) -> bool:
             "http error 403",
             "forbidden",
             "checkpoint",
+            "instagram api is not granting access",
+            "empty media response",
+            "unable to download json",
+        )
+    )
+
+
+def is_network_or_dns_error(exc: Exception) -> bool:
+    low = str(exc).lower()
+    return any(
+        needle in low
+        for needle in (
+            "curl:",
+            "could not resolve host",
+            "failed to perform",
+            "timed out",
+            "connection reset",
+            "connection aborted",
+            "network is unreachable",
+            "name or service not known",
+            "ssl",
         )
     )
 
@@ -158,15 +194,15 @@ def is_retryable_error(exc: Exception) -> bool:
     )
     if any(token in low for token in non_retryable):
         return False
-    return is_rate_limit_error(exc) or is_bot_or_auth_error(exc) or any(
+    return is_rate_limit_error(exc) or is_bot_or_auth_error(exc) or is_network_or_dns_error(exc) or any(
         token in low
         for token in (
-            "timed out",
-            "connection reset",
             "temporarily unavailable",
             "requested format is not available",
             "unable to download webpage",
+            "unable to extract",
             "impersonat",
+            "http error 400",
             "http error 5",
         )
     )
@@ -179,7 +215,11 @@ def build_retry_strategies(
     impersonate: str = "chrome",
     proxy_candidates: list[str | None] | None = None,
 ) -> list[RetryStrategy]:
-    """Build an ordered anti-429 fallback ladder tailored to the target platform."""
+    """Build an ordered fallback ladder starting with fast native Python IPv4.
+
+    curl_cffi impersonation is intentionally placed *after* plain Python requests because
+    bundled libcurl c-ares DNS can stall 30-60s inside some containerized environments.
+    """
     proxies = proxy_candidates or [None]
     primary_proxy = proxies[0]
     imp = impersonate if (impersonate and impersonate not in {"none", "off", "false", "0"}) else None
@@ -188,14 +228,14 @@ def build_retry_strategies(
 
     if is_youtube_url(url):
         strategies.append(
-            RetryStrategy("yt-primary", use_cookies=has_cookies, proxy=primary_proxy, impersonate_client=imp)
+            RetryStrategy("yt-primary", use_cookies=has_cookies, proxy=primary_proxy, impersonate_client=None)
         )
         strategies.append(
             RetryStrategy(
                 "yt-tv-mweb",
                 use_cookies=has_cookies,
                 proxy=proxies[1] if len(proxies) > 1 else primary_proxy,
-                impersonate_client=imp,
+                impersonate_client=None,
                 youtube_clients=("tv", "mweb"),
             )
         )
@@ -204,7 +244,7 @@ def build_retry_strategies(
                 "yt-safari-embedded",
                 use_cookies=False,
                 proxy=proxies[-1],
-                impersonate_client=alt_imp,
+                impersonate_client=None,
                 youtube_clients=("web_safari", "web_embedded"),
             )
         )
@@ -217,9 +257,18 @@ def build_retry_strategies(
                 youtube_clients=("android_vr",),
             )
         )
+        if imp:
+            strategies.append(
+                RetryStrategy(
+                    "yt-impersonate",
+                    use_cookies=has_cookies,
+                    proxy=proxies[-1],
+                    impersonate_client=imp,
+                )
+            )
     else:
         strategies.append(
-            RetryStrategy("primary", use_cookies=has_cookies, proxy=primary_proxy, impersonate_client=imp)
+            RetryStrategy("primary", use_cookies=has_cookies, proxy=primary_proxy, impersonate_client=None)
         )
         if len(proxies) > 1:
             for idx, extra_proxy in enumerate(proxies[1:], start=2):
@@ -228,37 +277,37 @@ def build_retry_strategies(
                         f"proxy-{idx}",
                         use_cookies=has_cookies,
                         proxy=extra_proxy,
-                        impersonate_client=imp,
+                        impersonate_client=None,
                     )
                 )
-        if alt_imp:
-            strategies.append(
-                RetryStrategy(
-                    "alt-impersonate",
-                    use_cookies=has_cookies,
-                    proxy=proxies[-1],
-                    impersonate_client=alt_imp,
-                )
-            )
         if has_cookies:
             strategies.append(
                 RetryStrategy(
                     "anonymous",
                     use_cookies=False,
                     proxy=proxies[-1],
+                    impersonate_client=None,
+                )
+            )
+        if imp:
+            strategies.append(
+                RetryStrategy(
+                    f"impersonate-{imp}",
+                    use_cookies=has_cookies,
+                    proxy=proxies[-1],
                     impersonate_client=imp,
                 )
             )
-        strategies.append(
-            RetryStrategy(
-                "plain-fallback",
-                use_cookies=False,
-                proxy=proxies[-1],
-                impersonate_client=None,
+        if alt_imp:
+            strategies.append(
+                RetryStrategy(
+                    f"impersonate-{alt_imp}",
+                    use_cookies=has_cookies,
+                    proxy=proxies[-1],
+                    impersonate_client=alt_imp,
+                )
             )
-        )
 
-    # Deduplicate identical strategies while preserving order
     deduped: list[RetryStrategy] = []
     seen: set[tuple[Any, ...]] = set()
     for s in strategies:
@@ -276,7 +325,7 @@ def _base_ydl_opts(
     proxy: str | None = None,
     socket_timeout: int = 30,
     force_ipv4: bool = True,
-    sleep_requests: float = 0.5,
+    sleep_requests: float = 0.0,
 ) -> dict[str, Any]:
     chosen_proxy = strategy.proxy if strategy is not None else proxy
     use_cookies = strategy.use_cookies if strategy is not None else True
@@ -286,21 +335,22 @@ def _base_ydl_opts(
         "no_warnings": True,
         "no_color": True,
         "socket_timeout": socket_timeout,
-        "retries": 3,
+        "retries": 2,
         "fragment_retries": 3,
-        "extractor_retries": 2,
+        "extractor_retries": 1,
         "geo_bypass": True,
         "nocheckcertificate": False,
         "concurrent_fragment_downloads": 2,
         "force_ipv4": force_ipv4,
-        "sleep_interval_requests": sleep_requests,
         "retry_sleep_functions": {
-            "http": lambda n: min(10.0, 0.8 * (2**n)),
-            "fragment": lambda n: min(8.0, 0.5 * (2**n)),
-            "extractor": lambda n: min(8.0, 0.7 * (2**n)),
+            "http": lambda n: min(6.0, 0.6 * (2**n)),
+            "fragment": lambda n: min(6.0, 0.5 * (2**n)),
+            "extractor": lambda n: min(5.0, 0.6 * (2**n)),
         },
         "http_headers": {"Accept-Language": "en-US,en;q=0.9"},
     }
+    if sleep_requests > 0:
+        opts["sleep_interval_requests"] = sleep_requests
     if use_cookies and cookie_path and cookie_path.exists():
         opts["cookiefile"] = str(cookie_path)
     if chosen_proxy:
@@ -478,14 +528,15 @@ def friendly_ytdlp_error(
     has_cobalt: bool = False,
     is_admin: bool = False,
 ) -> str:
-    """Convert raw yt-dlp errors into concise, actionable guidance."""
-    low = str(exc).lower()
+    """Convert raw yt-dlp errors into concise, actionable guidance without hiding real causes."""
+    detail = sanitize_error_detail(exc)
+    low = detail.lower()
     if "file is larger than max-filesize" in low:
         return f"This file exceeds the bot's size limit ({max_file_mb} MB). Try a lower quality or Audio option."
     if "private video" in low or "is private" in low:
-        return "This media is private and cannot be downloaded without authorized cookies."
+        return f"{platform} reports this media is private. Upload authorized cookies with /setcookies if you own access." if is_admin else "This media is private and cannot be downloaded without authorized cookies."
     if "unsupported url" in low:
-        return "This URL is not supported for extraction."
+        return f"This URL is not supported by {platform} extraction."
     if is_rate_limit_error(exc):
         base = (
             f"{platform} rate-limited this server's IP (HTTP 429) after multiple fallback attempts. "
@@ -503,15 +554,22 @@ def friendly_ytdlp_error(
                 base += f"\n\nAdmin tip: {', '.join(tips)}. Check /diag for runtime status."
         return base
     if is_bot_or_auth_error(exc) or "cookies" in low:
-        base = f"{platform} requested sign-in or bot verification on this server IP."
+        base = f"{platform} requested sign-in or blocked anonymous access from this server IP."
         if is_admin:
-            base += " Upload fresh cookies via /setcookies or check /diag."
+            base += f"\nDetails: {detail}\nAdmin tip: Upload fresh cookies via /setcookies or check /diag."
         else:
             base += " Ask the bot admin to configure fresh cookies."
         return base
-    if "video unavailable" in low or "not available" in low or "404" in low:
-        return "This media is unavailable, deleted, or region-restricted."
-    return "Could not extract or download media from this link. Please verify the link is public and try again."
+    if is_network_or_dns_error(exc):
+        return f"Network or DNS timeout reaching {platform}. Please retry in a moment.\nDetails: {detail}"
+    if "requested format is not available" in low or "no video formats found" in low:
+        base = f"No compatible format was returned by {platform} for this link."
+        if is_admin:
+            base += "\nAdmin tip: Check /diag to confirm FFmpeg and Deno JS are installed (Docker runtime)."
+        return base
+    if "video unavailable" in low or "not available" in low or "http error 404" in low:
+        return f"This {platform} media is unavailable, deleted, or region-restricted."
+    return f"Could not extract media from {platform}.\nReason: {detail}"
 
 
 def _probe_sync(
@@ -619,7 +677,7 @@ async def probe_url(
     socket_timeout: int = 30,
     force_ipv4: bool = True,
     impersonate: str = "chrome",
-    sleep_requests: float = 0.5,
+    sleep_requests: float = 0.0,
     rate_limits: RateLimitTracker | None = None,
 ) -> ProbeResult:
     """Extract metadata and selectable formats in a worker thread with anti-429 fallbacks."""
@@ -885,7 +943,7 @@ async def download_with_ytdlp(
     socket_timeout: int = 30,
     force_ipv4: bool = True,
     impersonate: str = "chrome",
-    sleep_requests: float = 0.5,
+    sleep_requests: float = 0.0,
     rate_limits: RateLimitTracker | None = None,
     cancel_event: Any = None,
     async_progress: Callable[[int, int, float | None, float | None], Any] | None = None,
