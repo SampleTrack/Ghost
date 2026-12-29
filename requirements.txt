@@ -1,0 +1,22 @@
+# Telegram MTProto client (Kurigram = actively maintained Pyrogram fork; drop-in `pyrogram` imports)
+# [fast] installs kuricrypt (Rust crypto) + uvloop on Linux/macOS
+Kurigram[fast]==2.2.28
+
+# Multi-platform media extractor (includes yt-dlp-ejs, mutagen, brotli, certifi, pycryptodomex)
+yt-dlp[default]==2026.12.12
+
+# MongoDB async driver (Atlas M0 friendly)
+motor==3.7.1
+pymongo==4.20.3
+dnspython==2.9.2
+
+# Async HTTP server (Render health endpoint) & streaming direct downloader
+aiohttp==3.14.5
+aiofiles==25.1.0
+
+# Media thumbnail handling & system metrics
+Pillow==13.0.0
+psutil==7.2.2
+
+# Local environment loading
+python-dotenv==1.2.5
